@@ -424,19 +424,16 @@ jobs:
           print("Applied AO Tennis 2 IADD3.RS carry correction.")
           PYFIX
 
-          dotnet publish dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj -c Release
-          published="$(find dm/gfx/tools/dmsh_xlate -path '*/Release/*/Ryujinx.Graphics.Shader.dll' -type f -print -quit)"
-          test -n "$published" && test -s "$published" || { echo "::error::Published Ryujinx.Graphics.Shader.dll was not found"; exit 1; }
-          cp "$published" dm/gfx/tools/dmsh_xlate_bin/Ryujinx.Graphics.Shader.dll
-          if [[ -f dm/gfx/tools/tool_lock.py ]]; then
-            python3 dm/gfx/tools/tool_lock.py --update-lock
-            python3 dm/gfx/tools/tool_lock.py --check-tools
-          else
-            # Older pinned NXNative revisions keep these commands in dmsh_chain.py.
-            python3 dm/gfx/tools/dmsh_chain.py --update-lock
-            python3 dm/gfx/tools/dmsh_chain.py --check-tools
-          fi
-          echo "Rebuilt translator DLL and refreshed the tool fingerprints. The game-specific chain header is refreshed after Title ID detection."
+          # NXNative's translator is NativeAOT and embeds a source SHA. Publishing
+          # only the Ryujinx DLL leaves the committed native dmsh_xlate stale.
+          # Use the repository script so it rebuilds the native universal binary
+          # from the patched source, then update the fingerprint lock.
+          test -x dm/tools/native_tools.sh || chmod +x dm/tools/native_tools.sh
+          dm/tools/native_tools.sh dmsh_xlate
+          test -s dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate || { echo "::error::Native dmsh_xlate was not produced"; exit 1; }
+          python3 dm/gfx/tools/tool_lock.py --update-lock
+          python3 dm/gfx/tools/tool_lock.py --check-tools
+          echo "Rebuilt native dmsh_xlate from patched in-repo source and refreshed its tool lock. The game-specific chain header is refreshed after Title ID detection."
 
       - name: Restore Homebrew download cache
         id: homebrew-cache
