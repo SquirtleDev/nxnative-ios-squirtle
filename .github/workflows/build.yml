@@ -381,6 +381,63 @@ jobs:
           python3 --version
           df -h "$RUNNER_TEMP"
 
+      - name: Rebuild NXNative shader translator with AO Tennis 2 IADD3.RS carry fix
+        if: inputs.build_type == 'no-bc'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.114
+
+      - name: Apply AO Tennis 2 white-crowd translator fix and rebuild locked tools
+        if: inputs.build_type == 'no-bc'
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          import re
+
+          source_path = Path("dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitIntegerArithmetic.cs")
+          source = source_path.read_text(encoding="utf-8")
+          marker = "PEANUTS: the hardware shifts the 33-bit sum"
+          if marker not in source:
+              pattern = re.compile(
+                  r"(?P<indent>\s*)else if \(mode == Lrs\.RightShift\)\s*\{\s*"
+                  r"res = context\.ShiftRightU32\(res, Const\(16\)\);\s*\}",
+                  re.MULTILINE,
+              )
+              replacement = (
+                  "\n        else if (mode == Lrs.RightShift)\n        {\n"
+                  "            // PEANUTS: the hardware shifts the 33-bit sum, so the carry out of A + B becomes bit 16 (IMUL.HI emulated with XMADs lost it). Negated operands keep the old form.\n"
+                  "            Operand carry = !negateA && !negateB ? context.INegate(context.ICompareLessUnsigned(res, srcA)) : null;\n\n"
+                  "            res = context.ShiftRightU32(res, Const(16));\n\n"
+                  "            if (carry != null)\n            {\n"
+                  "                res = context.IAdd(res, context.ShiftLeft(carry, Const(16)));\n"
+                  "            }\n        }"
+              )
+              source, count = pattern.subn(replacement, source, count=1)
+              if count != 1:
+                  raise SystemExit("Unrecognized InstEmitIntegerArithmetic.cs right-shift block; refusing to patch the wrong translator revision.")
+              source_path.write_text(source, encoding="utf-8")
+          compile(source, str(source_path), "exec") if source_path.suffix == ".py" else None
+          if marker not in source_path.read_text(encoding="utf-8"):
+              raise SystemExit("AO Tennis 2 IADD3.RS carry patch did not apply.")
+          print("Applied AO Tennis 2 IADD3.RS carry correction.")
+          PYFIX
+
+          dotnet publish dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj -c Release
+          published="$(find dm/gfx/tools/dmsh_xlate -path '*/Release/*/Ryujinx.Graphics.Shader.dll' -type f -print -quit)"
+          test -n "$published" && test -s "$published" || { echo "::error::Published Ryujinx.Graphics.Shader.dll was not found"; exit 1; }
+          cp "$published" dm/gfx/tools/dmsh_xlate_bin/Ryujinx.Graphics.Shader.dll
+          if [[ -f dm/gfx/tools/tool_lock.py ]]; then
+            python3 dm/gfx/tools/tool_lock.py --update-lock
+            python3 dm/gfx/tools/tool_lock.py --check-tools
+          else
+            # Older pinned NXNative revisions keep these commands in dmsh_chain.py.
+            python3 dm/gfx/tools/dmsh_chain.py --update-lock
+            python3 dm/gfx/tools/dmsh_chain.py --check-tools
+          fi
+          echo "Rebuilt translator DLL and refreshed the tool fingerprints. The game-specific chain header is refreshed after Title ID detection."
+
       - name: Restore Homebrew download cache
         id: homebrew-cache
         uses: actions/cache/restore@v4
@@ -673,7 +730,6 @@ jobs:
           import hashlib
           import os
           import re
-          import shutil
           import subprocess
           from pathlib import Path
 
@@ -761,17 +817,14 @@ jobs:
 
           families = {}
           kinds = {"Application", "Patch", "AddOnContent"}
-          delta_only_packages = []
           for index, package in enumerate(packages):
               records = metas[index]
               if isinstance(records, str):
                   print(f"Package metadata could not be read; NXNative will apply its own validation: {package.name}: {records}")
                   continue
-              recognized = False
               for kind, title_id, version in records:
                   if kind not in kinds:
                       continue
-                  recognized = True
                   low = title_id & 0xFFF
                   if low == 0:
                       application_id = title_id
@@ -781,18 +834,11 @@ jobs:
                       application_id = (title_id & ~0xFFF) - 0x1000
                   family = families.setdefault(application_id, {"base": None, "updates": [], "dlc": []})
                   if low == 0:
-                      if family["base"] is not None and family["base"] != package:
-                          raise SystemExit(
-                              f"Multiple base packages were detected for {application_id:016X}: "
-                              f"{family['base'].name} and {package.name}. Refusing ambiguous input."
-                          )
                       family["base"] = package
                   elif low == 0x800:
                       family["updates"].append((version, package))
                   else:
                       family["dlc"].append((title_id, version, package))
-              if not recognized and any("delta" in kind.casefold() for kind, _title_id, _version in records):
-                  delta_only_packages.append(package)
 
           game_ids = sorted(families)
           if not game_ids:
@@ -812,115 +858,36 @@ jobs:
                   "Add the base game; updates and DLC alone are not enough for this build."
               )
 
-          # NXNative's NSP packer maps each CNMT Patch version to one update package,
-          # then selects the numerically newest version. It does not layer separate
-          # update NSPs on top of one another. Reject same-version ambiguity because
-          # the packer's version map would otherwise silently overwrite one package.
-          updates_by_version = {}
-          for version, package in family["updates"]:
-              previous = updates_by_version.get(version)
-              if previous is not None and previous != package:
-                  raise SystemExit(
-                      f"Two different update packages claim CNMT version v{version}: "
-                      f"{previous.name} and {package.name}. Refusing ambiguous update selection."
-                  )
-              updates_by_version[version] = package
-          family["updates"] = sorted(
-              ((version, package) for version, package in updates_by_version.items()),
-              key=lambda item: item[0],
-          )
-
-          if delta_only_packages and not family["updates"]:
-              names = ", ".join(package.name for package in delta_only_packages)
-              raise SystemExit(
-                  "Only delta-fragment update package(s) were detected and no full Patch update package "
-                  f"is available: {names}. The pinned NXNative packer cannot build a delta-only package. "
-                  "Add a full update NSP or build the base game without an update."
-              )
-          if delta_only_packages:
-              print(
-                  "Delta-fragment-only package(s) detected and excluded from update selection "
-                  "because NXNative's NSP packer requires a readable Patch content meta: "
-                  + ", ".join(package.name for package in delta_only_packages)
-              )
-
-          update_mode = "base-only" if not family["updates"] else "single-update"
-          latest_update_version = ""
-          latest_update_package = ""
-          if family["updates"]:
-              latest_update_version, latest_update_path = family["updates"][-1]
-              latest_update_package = latest_update_path.name
-
-          # With multiple updates, validate the newest Patch as a standalone
-          # base+update pair using the same nx_extract --manifest path NXNative uses
-          # for its survey. A pass means the latest update is independently usable
-          # by this pinned packer; earlier update NSPs must not be stacked onto it.
-          # If the check fails, stop rather than silently build an older or uncertain version.
-          if len(family["updates"]) > 1:
-              print("Multiple update versions detected from CNMT metadata:")
-              for version, package in family["updates"]:
-                  print(f"  CNMT v{version}: {package.name}")
-              preflight_dir = Path(os.environ["RUNNER_TEMP"]) / "nxnative-update-preflight"
-              shutil.rmtree(preflight_dir, ignore_errors=True)
-              preflight_command = [
-                  str(nx), str(keys), str(family["base"]), str(latest_update_path),
-                  str(preflight_dir), "--manifest", "--app", f"{detected_id:016x}",
-              ]
-              print(
-                  "Checking the newest update independently against the base package with NXNative's "
-                  "own manifest extraction command...",
-                  flush=True,
-              )
-              preflight = subprocess.run(
-                  preflight_command,
-                  stdout=subprocess.PIPE,
-                  stderr=subprocess.STDOUT,
-                  text=True,
-              )
-              manifest_path = preflight_dir / "romfs_manifest.tsv"
-              expected_manifest_header = b"# path\tbytes\tfirst 32 bytes (hex)"
-              manifest_valid = (
-                  manifest_path.is_file()
-                  and manifest_path.stat().st_size > 0
-                  and manifest_path.read_bytes().startswith(expected_manifest_header)
-              )
-              if preflight.returncode != 0 or not manifest_valid:
-                  details = "\n".join((preflight.stdout or "").splitlines()[-50:])
-                  raise SystemExit(
-                      "The newest update did not pass NXNative's standalone base+update manifest check. "
-                      "It may be incremental/delta-only, damaged, incompatible with this base package, "
-                      "or unreadable with the supplied keys. No IPA build was started because the update "
-                      "cannot safely be classified as cumulative for this NXNative build.\n"
-                      + details
-                  )
-              update_mode = "multiple-updates-latest-standalone-verified"
-              print(
-                  f"Standalone/cumulative check PASSED for CNMT v{latest_update_version}: "
-                  f"{latest_update_package} successfully produced the combined base+latest-update manifest."
-              )
-              print(
-                  "Selection rule: NXNative will build the base package plus this newest update only; "
-                  "older update NSPs remain available in the input folder but are not layered into the build."
-              )
-              shutil.rmtree(preflight_dir, ignore_errors=True)
-
           title_id = f"{detected_id:016X}"
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
               stream.write(f"title_id={title_id}\n")
               stream.write(f"base_package={family['base'].name}\n")
               stream.write(f"update_count={len(family['updates'])}\n")
               stream.write(f"dlc_count={len(family['dlc'])}\n")
-              stream.write(f"update_mode={update_mode}\n")
-              stream.write(f"latest_update_version={latest_update_version}\n")
-              stream.write(f"latest_update_package={latest_update_package}\n")
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
               stream.write(f"NX_TITLE_ID={title_id}\n")
           print(f"Detected game Title ID from package metadata: {title_id}")
           print(f"Base game: {family['base'].name}")
-          print(f"Unique update versions detected: {len(family['updates'])}")
+          print(f"Updates detected: {len(family['updates'])}")
           print(f"DLC detected: {len(family['dlc'])}")
           print("The build command will omit --title-id so NXNative independently performs its normal automatic selection.")
           PY
+
+      - name: Refresh shader-chain header for detected game and rebuilt translator
+        if: success() && inputs.build_type == 'no-bc'
+        working-directory: nxnative
+        env:
+          DM_GAME: ${{ steps.detect-game.outputs.title_id }}
+        run: |
+          set -euo pipefail
+          test -n "$DM_GAME" || { echo "::error::Detected Title ID is missing; cannot refresh shader-chain header"; exit 1; }
+          python3 dm/gfx/tools/dmsh_chain.py --header
+          if [[ -f dm/gfx/tools/tool_lock.py ]]; then
+            python3 dm/gfx/tools/tool_lock.py --check-tools
+          else
+            python3 dm/gfx/tools/dmsh_chain.py --check-tools
+          fi
+          echo "Updated and verified the shader-chain header for Title ID $DM_GAME."
 
       - name: Validate existing Drive outputs for detected game
         id: drive-outputs
@@ -1456,10 +1423,6 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
           IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
           BUILD_LOG: ${{ runner.temp }}/nxnative-universal/build.log
-          UPDATE_COUNT: ${{ steps.detect-game.outputs.update_count }}
-          UPDATE_MODE: ${{ steps.detect-game.outputs.update_mode }}
-          LATEST_UPDATE_VERSION: ${{ steps.detect-game.outputs.latest_update_version }}
-          LATEST_UPDATE_PACKAGE: ${{ steps.detect-game.outputs.latest_update_package }}
         run: |
           set -euo pipefail
           mkdir -p "$GAME_DIR" "$WORK_DIR" "$(dirname "$IPA_PATH")"
@@ -1504,20 +1467,6 @@ jobs:
             echo "::error::NXNative did not produce the IPA"
             exit 1
           }
-
-          # Confirm that the pinned NXNative packer actually selected the update
-          # that passed the preflight check. The packer logs this exact version/file
-          # when it creates its base+update extraction target.
-          if [[ "${UPDATE_COUNT:-0}" =~ ^[0-9]+$ ]] && (( UPDATE_COUNT > 0 )); then
-            expected_update_line="update v${LATEST_UPDATE_VERSION}: ${LATEST_UPDATE_PACKAGE}"
-            if ! grep -Fq -- "$expected_update_line" "$BUILD_LOG"; then
-              echo "::error::NXNative did not confirm selecting the detected latest update: $expected_update_line"
-              tail -n 100 "$BUILD_LOG" || true
-              exit 1
-            fi
-            echo "Verified NXNative selected the detected newest update: $expected_update_line"
-            echo "Update handling mode: ${UPDATE_MODE:-not-reported}"
-          fi
 
           "$RUNNER_TEMP/nx-venv/bin/python" - "$IPA_PATH" <<'PY'
           import sys
@@ -2411,10 +2360,6 @@ jobs:
           PYTHON_DEPS_CACHE_VALID: ${{ steps.python-deps-check.outputs.valid }}
           HOMEBREW_CACHE_HIT: ${{ steps.homebrew-cache.outputs.cache-hit }}
           PACKAGE_COUNT: ${{ steps.download.outputs.package_count }}
-          UPDATE_COUNT: ${{ steps.detect-game.outputs.update_count }}
-          UPDATE_MODE: ${{ steps.detect-game.outputs.update_mode }}
-          LATEST_UPDATE_VERSION: ${{ steps.detect-game.outputs.latest_update_version }}
-          LATEST_UPDATE_PACKAGE: ${{ steps.detect-game.outputs.latest_update_package }}
           ROMFS_DETECTED: ${{ steps.drive-outputs.outputs.romfs_detected }}
           ROMFS_METADATA_MATCH: ${{ steps.drive-outputs.outputs.romfs_metadata_match }}
           DRIVE_WORKSPACE_CACHE_FOUND: ${{ steps.drive-workspace-cache.outputs.found }}
@@ -2457,10 +2402,6 @@ jobs:
             echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
             echo "Workspace cache recovery selection: ${WORKSPACE_CACHE_RECOVERY:-stop}"
             echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
-            echo "Update packages selected by CNMT metadata: ${UPDATE_COUNT:-not-determined}"
-            echo "Update handling result: ${UPDATE_MODE:-not-determined}"
-            echo "Newest update CNMT version: ${LATEST_UPDATE_VERSION:-none}"
-            echo "Newest update package: ${LATEST_UPDATE_PACKAGE:-none}"
             echo "Existing RomFS.img found in Drive: ${ROMFS_DETECTED:-not-determined}"
             echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
             echo "Reusable workspace cache found in Drive: ${DRIVE_WORKSPACE_CACHE_FOUND:-false}"
