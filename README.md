@@ -33,6 +33,7 @@ The full [tested games table](dm/games/README.md#games) includes original Switch
 These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
 - [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](dm/games/04006F8002326000/README.md)
+- [Assassin's Creed Shadows](dm/games/04008150213A2000/README.md) — Animus Hub and opening Kyoto sequence tested with the Mac development build
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
@@ -42,6 +43,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
+- [FATAL FRAME II: Crimson Butterfly REMAKE](dm/games/04005550254B8000/README.md) — opening cutscene and forest path tested with the Mac development build
 - [FINAL FANTASY VII REBIRTH](dm/games/04008BE0262BC000/README.md) — opening and Sector 0 tested with the Mac development build
 - [FINAL FANTASY VII REMAKE INTERGRADE](dm/games/040093D0233B0000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
@@ -79,8 +81,10 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Resident Evil Village Gold Edition](dm/games/0400B78024F7E000/README.md)
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
+- [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
+- [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)
 - [Super Mario Odyssey](dm/games/0400000000010000/README.md)
 - [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](dm/games/0400965017338001/README.md)
 - [The Adventures of Elliot: The Millennium Tales](dm/games/0400B6302227E000/README.md)

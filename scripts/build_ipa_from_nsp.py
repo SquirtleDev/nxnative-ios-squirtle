@@ -1138,7 +1138,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
                      'legacy paks (version 4, DRAGON QUEST XI S) and version 11 paks without shader code archives (OCTOPATH TRAVELER II) keep them inline in the cooked packages, which the shader split reads file by file')
     if extra: notes.append('modules besides main / sdk: {}; the provisional profile loads {} (load order main, subsdk*, sdk)'.format(", ".join(f'{n} ({mods[n]["kind"]})' for n in extra), G["modules"][0])
                            + ('; the build adds {}: the NROs import from {}'.format(', '.join(nro_add), 'it' if len(nro_add) == 1 else 'them') if nro_add else ''))
-    if rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']: notes.append('Unity: the shaders are Shader objects in UnityFS bundles and data.unity3d, which shader_split.py reads through unityfs.py (written for Unity 2020.3\'s Switch format, also read for 2017.2, 2017.4, 2018.3, 2019.4, 2021.2, 2021.3, 2022.3, 6000.0 and 6000.3; check other Unity versions first)')
+    if rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']: notes.append('Unity: the shaders are Shader objects in UnityFS bundles and data.unity3d, which shader_split.py reads through unityfs.py (written for Unity 2020.3\'s Switch format, also read for 2017.1, 2017.2, 2017.4, 2018.3, 2019.4, 2021.2, 2021.3, 2022.3, 6000.0 and 6000.3; check other Unity versions first)')
     if F['glslc']: notes.append(f'main has {F["glslc"]} GLSLC compiler output magics (0x19866891): shader_split.py takes those that are whole outputs (13 Sentinels and the KTGL games compile their shaders into main; Unity\'s player has 11 of its own)')
     if rom['mags']['Trinity pack']: notes.append('Trinity packs (Game Freak, arc/data.trpfs with its index data.trpfd): the shaders are BNSH inside Oodle Mermaid streams; shader_split.py decodes them with the game\'s own OodleLZ_Decompress in the Mac host, which dm/host/hle_oodle.c finds by the library\'s name string')
     elif rom['mags']['PlatinumGames PKZ']: notes.append('PlatinumGames PKZ archives (pkzl; Bayonetta 3): DAT archives inside, compressed per entry (OodleKraken, ZStandard or None); the shaders are shader objects (VSO / PSO / CSO …) in DATs, which shader_split.py reads (pkz_entries, pg_shader), Oodle Kraken through the game\'s own streaming decoder in the Mac host (dm/host/hle_oodle.c)')
@@ -2302,7 +2302,7 @@ def patch_files(repo, exe_dir, mods, game_id=None):
     its MATCH_CUTS are SDK-wide and apply to builds it does not name, as engine_patches.py's (engine-wide) do. The patches.py of profiles in DM_GAMES_DIR (a provisional profile's) count too, as patch_nso.py loads them"""
     ids = {build_id(exe_dir / m) for m in mods}
     selected = Path(game_id).name if game_id else None
-    extra = [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    extra = [p for d in gamemod.extra_dirs() for p in sorted(d.glob('*/patches.py'))]
     shared = [repo / 'dm/tools/sdk_patches.py', repo / 'dm/tools/engine_patches.py']   # their MATCH_CUTS apply to every game's module of a kind
     files = {}
     for p in shared + sorted((repo / 'dm/games').glob('*/patches.py')) + extra: files.setdefault(p.resolve(), p)
@@ -2488,7 +2488,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
+    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 're_engine_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
@@ -2775,50 +2775,86 @@ def _ue_decoder_key(repo):
     return fingerprint(('files', tools + ([oodle] if oodle.is_file() else [])))
 
 
+def _ue_romfs_sig(src, uepak):
+    if rfs.is_image(src):
+        return {'kind': 'image', 'image': _ue_file_id(src)}
+    files = {}
+    src_path = Path(src)
+    if src_path.is_dir():
+        for dp, _, fs in os.walk(src_path):
+            for name in fs:
+                if name.endswith(('.pak', '.utoc', '.ucas')):
+                    p = Path(dp) / name
+                    rel = p.relative_to(src_path).as_posix()
+                    files[rel] = _ue_file_id(p)
+                    if name.endswith('.utoc'):
+                        for up in uepak.toc_ucas_paths(p):
+                            upath = Path(up)
+                            urel = upath.relative_to(src_path).as_posix()
+                            files.setdefault(urel, _ue_file_id(upath))
+        for p in src_path.iterdir():
+            if p.name.startswith('Manifest_') and p.name.endswith('.txt') and p.is_file():
+                files[p.relative_to(src_path).as_posix()] = _ue_file_id(p)
+    return {'kind': 'loose', 'files': [[k, files[k]] for k in sorted(files)]}
+
+
+def _dlc_ue_tag(root):
+    p = Path(root)
+    return p.name.removesuffix('.img') if rfs.is_image(p) else p.name
+
+
+def _dlc_has_ue_archives(dlc_roms, main_nso, repo):
+    if not dlc_roms:
+        return False
+    sys.path.insert(0, str(repo / 'dm/gfx/tools')); import uepak
+    mains = [str(main_nso)] if main_nso and Path(main_nso).is_file() else []
+    for root in dlc_roms:
+        s = str(root)
+        if not any(f.endswith(('.pak', '.utoc')) for _, _, fs in rfs.walk(s) for f in fs):
+            continue
+        if uepak.io_shader_tocs(s) or uepak.unreal_paks(s, inline=False, mains=mains):
+            return True
+    return False
+
+
 def ue_stamp(d, repo=None):
     """Identity of an extraction's Unreal shader decode inputs: containing RomFS.img identity when packed, or participating pak/TOC/UCAS/Manifest identities when loose,
     plus the source ExeFS/main used to select keys and the versions of the applicable decoder inputs."""
     r = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(r / 'dm/gfx/tools')); import uepak
     d = Path(d)
-    src = rfs.source(d)
-    if rfs.is_image(src):
-        romfs_sig = {'kind': 'image', 'image': _ue_file_id(src)}
-    else:
-        files = {}
-        src_path = Path(src)
-        if src_path.is_dir():
-            for dp, _, fs in os.walk(src_path):
-                for name in fs:
-                    if name.endswith(('.pak', '.utoc', '.ucas')):
-                        p = Path(dp) / name
-                        rel = p.relative_to(src_path).as_posix()
-                        files[rel] = _ue_file_id(p)
-                        if name.endswith('.utoc'):
-                            for up in uepak.toc_ucas_paths(p):
-                                upath = Path(up)
-                                urel = upath.relative_to(src_path).as_posix()
-                                files.setdefault(urel, _ue_file_id(upath))
-            for p in src_path.iterdir():
-                if p.name.startswith('Manifest_') and p.name.endswith('.txt') and p.is_file():
-                    files[p.relative_to(src_path).as_posix()] = _ue_file_id(p)
-        romfs_sig = {'kind': 'loose', 'files': [[k, files[k]] for k in sorted(files)]}
     payload = {
-        'romfs': romfs_sig,
+        'romfs': _ue_romfs_sig(rfs.source(d), uepak),
         'main': _ue_file_id(d / 'ExeFS/main'),
         'decoder': _ue_decoder_key(r),
     }
     return 'ue-archives-v3\n' + json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n'
 
 
-def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
+def ue_aoc_stamp(dlc_roms, main_nso, repo=None):
+    """Identity of DLC Unreal shader decode inputs: each DLC root (image or directory), ExeFS/main used for keys, and the decoder tools."""
+    r = Path(repo) if repo is not None else Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(r / 'dm/gfx/tools')); import uepak
+    payload = {
+        'dlc': [[_dlc_ue_tag(p), _ue_romfs_sig(p, uepak)] for p in dlc_roms],
+        'main': _ue_file_id(main_nso),
+        'decoder': _ue_decoder_key(r),
+    }
+    return 'ue-aoc-archives-v1\n' + json.dumps(payload, separators=(',', ':'), sort_keys=True) + '\n'
+
+
+def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms=(), main_nso=None, base_romfs=None):
     """A game with Unreal paks (Octopath Traveler 0): Unreal Engine keeps its shaders in the shader code archives of its paks, each shader Oodle-compressed, and only the game's own Oodle
     decodes them. dm/gfx/tools/uepak.py takes the archives out of the paks (the pak index is AES-encrypted with a key from main) and writes one Oodle job; the game's code decodes it in the Mac host
-    (DM_OODLE_JOB, dm/host/hle_oodle.c: right before nnMain, then the host exits), and the decoded archives go to <version dir>/ue_shaders, where shader_split.py reads them.
+    (DM_OODLE_JOB, dm/host/hle_oodle.c: right before nnMain, then the host exits), and the decoded archives go to <version dir>/ue_shaders (and <work>/aoc_ue_shaders/<dlc id>/ for DLC paks,
+    Pinball FX), where shader_split.py reads them.
     The job runs the packed version's code (Oodle's format does not change between builds). Unreal Engine 4.26 and later compress shaders with LZ4 by default (DRAGON QUEST VII Reimagined),
     which uepak.py decodes itself, as it does with Zlib in version 1 archives. Unreal Engine 5.6 (FINAL FANTASY RESONANCE) keeps its shader libraries in the IoStore container instead, two layers
     of Oodle (container blocks, then each shader group): uepak.py reads them through the game's Oodle in the host's tool mode (uepak.OodleHost), with no boot. A folder whose stamp matches its inputs is reused"""
     sys.path.insert(0, str(repo / 'dm/gfx/tools')); import uepak
+    dlc_roms = tuple(dlc_roms)
+    main_path = Path(main_nso) if main_nso is not None else dirs[pkg_ver] / 'ExeFS/main'
+    base_src = Path(base_romfs) if base_romfs is not None else rfs.source(dirs[pkg_ver])
     stamps = {v: ue_stamp(d, repo) for v, d in dirs.items()}
     todo = {}
     for v, d in dirs.items():
@@ -2826,41 +2862,59 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
         try: ok = sf.is_file() and sf.read_text() == stamps[v]
         except OSError: ok = False
         if not ok: todo[v] = d
+    aoc_out = work / 'aoc_ue_shaders'
+    aoc_stamp, aoc_todo = None, False
+    if dlc_roms:
+        aoc_stamp = ue_aoc_stamp(dlc_roms, main_path, repo)
+        sf = aoc_out / 'stamp'
+        try: ok = sf.is_file() and sf.read_text() == aoc_stamp
+        except OSError: ok = False
+        aoc_todo = not ok
+    elif aoc_out.exists():
+        rmtree(aoc_out)
     PROG.stage('UE shader decode')
-    if not todo:
-        say(f'reusing the decoded shader archives: {", ".join(str(d / "ue_shaders") for d in dirs.values())}')
+    if not todo and not aoc_todo:
+        reused_dirs = [str(d / 'ue_shaders') for d in dirs.values()] + ([str(aoc_out)] if dlc_roms and aoc_out.is_dir() else [])
+        say(f'reusing the decoded shader archives: {", ".join(reused_dirs)}')
         PROG.end('reused'); return
     t0, total, host = time.time(), 0, None
-    for v, d in todo.items():
-        before = stamps[v]
-        jd, rd, log = work / f'tmp/ue_job_{v}', work / 'tmp/ue_run', logs / f'ue_decode_{v}.log'
+    def decode_root(src_romfs, root_main, jd, rd, log, label):
+        nonlocal host
         rmtree(jd); rmtree(rd)
         for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
         dec = None
-        if uepak.io_shader_tocs(str(rfs.source(d))):
+        if uepak.io_shader_tocs(str(src_romfs)):
             if not host:
                 PROG.set(step='building the Mac host')
                 host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
             dec = uepak.OodleHost(host, patched, env)
-        PROG.set(step=f'{v}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
-        try: listing, n = uepak.job(str(rfs.source(d)), str(d / 'ExeFS/main'), str(jd), decode=dec)
+        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
+        try: listing, n = uepak.job(str(src_romfs), str(root_main), str(jd), decode=dec)
         except ValueError as e: raise BuildError(str(e)) from e   # a damaged pak, archive or main (uepak's errors name it)
         finally:
             if dec: dec.close()
+        return listing, n
+    def run_oodle(jd, rd, log, label, n):
+        nonlocal host
+        if not host:
+            PROG.set(step='building the Mac host')
+            host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+        PROG.set(step=f'{label}: decoding {n:,} shaders in the Mac host')
+        henv = dict(env, DM_ROMFS=str(base_src), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_OODLE_JOB=str(jd / 'oodle.job'))
+        rc = boot_mac(host, patched, henv, rd, log, UE_DECODE_SECS)
+        if rc != 0 or not (jd / 'oodle.job.out').exists():
+            PROG.end(ok=False)
+            PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
+            raise BuildError(f'the Oodle decode run stopped with exit {rc} (host output: {log})')
+    for v, d in todo.items():
+        before = stamps[v]
+        jd, rd, log = work / f'tmp/ue_job_{v}', work / 'tmp/ue_run', logs / f'ue_decode_{v}.log'
+        listing, n = decode_root(rfs.source(d), d / 'ExeFS/main', jd, rd, log, v)
         if not listing: raise BuildError(f'the RomFS has Unreal paks, but none under {rfs.source(d)} holds a shader code archive: where the shaders are has to be found first')
         say(f'{v}: ' + '; '.join(f'{x["name"]} {x["shaders"]:,} shaders' + (f' ({x["compression"]})' if x.get('compression') else '') for x in listing)
             + (f'; decoding {n:,} with the game\'s Oodle in the Mac host' if n else ''))
         if n:   # Oodle-compressed shaders (Octopath Traveler 0); LZ4 ones (Unreal Engine 4.26 and later by default) are decoded by uepak.py already
-            if not host:
-                PROG.set(step='building the Mac host')
-                host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
-            PROG.set(step=f'{v}: decoding {n:,} shaders in the Mac host')
-            henv = dict(env, DM_ROMFS=str(rfs.source(dirs[pkg_ver])), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_OODLE_JOB=str(jd / 'oodle.job'))
-            rc = boot_mac(host, patched, henv, rd, log, UE_DECODE_SECS)
-            if rc != 0 or not (jd / 'oodle.job.out').exists():
-                PROG.end(ok=False)
-                PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
-                raise BuildError(f'the Oodle decode run stopped with exit {rc} (host output: {log})')
+            run_oodle(jd, rd, log, v, n)
         out = d / 'ue_shaders.partial'; rmtree(out)
         uepak.finish(str(jd), str(out)); (out / 'stamp').write_text(before)
         if ue_stamp(d, repo) != before:
@@ -2868,6 +2922,32 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
             PROG.end(ok=False)
             raise BuildError(f'{v}: Unreal shader inputs changed while decoding; run again when inputs are stable')
         swap_in(out, d / 'ue_shaders'); rmtree(jd); rmtree(rd); total += sum(x['shaders'] for x in listing)
+    if aoc_todo:
+        aoc_partial = work / 'aoc_ue_shaders.partial'; rmtree(aoc_partial); aoc_partial.mkdir(parents=True)
+        aoc_dlcs, aoc_archives, aoc_shaders, aoc_oodle = 0, 0, 0, 0
+        for r in dlc_roms:
+            s = str(r)
+            if not any(f.endswith(('.pak', '.utoc')) for _, _, fs in rfs.walk(s) for f in fs):
+                continue
+            if not (uepak.io_shader_tocs(s) or uepak.unreal_paks(s, inline=False, mains=[str(main_path)])):
+                continue
+            dlc_id = _dlc_ue_tag(r)
+            jd, rd, log = work / f'tmp/ue_job_aoc_{dlc_id}', work / 'tmp/ue_run', logs / f'ue_decode_aoc_{dlc_id}.log'
+            listing, n = decode_root(r, main_path, jd, rd, log, f'DLC {dlc_id}')
+            if listing:
+                if n: run_oodle(jd, rd, log, f'DLC {dlc_id}', n)
+                uepak.finish(str(jd), str(aoc_partial / dlc_id))
+                aoc_dlcs += 1; aoc_archives += len(listing); aoc_shaders += sum(x['shaders'] for x in listing); aoc_oodle += n
+            rmtree(jd); rmtree(rd)
+        if aoc_archives:
+            say(f'DLC: {aoc_archives:,} shader archive(s), {aoc_shaders:,} shaders across {aoc_dlcs} DLC'
+                + (f' ({aoc_oodle:,} decoded with Oodle)' if aoc_oodle else ''))
+        (aoc_partial / 'stamp').write_text(aoc_stamp)
+        if ue_aoc_stamp(dlc_roms, main_path, repo) != aoc_stamp:
+            rmtree(aoc_partial)
+            PROG.end(ok=False)
+            raise BuildError('DLC: Unreal shader inputs changed while decoding; run again when inputs are stable')
+        swap_in(aoc_partial, aoc_out); total += aoc_shaders
     PROG.end(f'{total:,} shaders in {hms(time.time() - t0)}')
 
 
@@ -3380,6 +3460,11 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
         play_files.extend(p for p in sorted(folder.glob('*.glslc')) if p.is_file() and re.fullmatch(r'[0-9a-f]{16}\.glslc', p.name))
     if play_files: inputs += ['glslc_play', ('files', play_files)]
     inputs += dlc_inputs(dlc_roms)
+    if dlc_roms and env.get('DM_AOC_UE_SHADERS'):
+        aoc_ue = Path(env['DM_AOC_UE_SHADERS'])
+        if aoc_ue.is_dir():
+            aoc_files = sorted(p for p in aoc_ue.glob('*/*.ushaderbytecode') if not p.name.startswith('._'))
+            inputs += [('stat', aoc_ue)] if provisional else ['aoc_ue', [(p.parent.name, p.name) for p in aoc_files], ('files', aoc_files)]
     if oodle:   # a host or rewriter fix can change what the game's decoder produces
         PROG.set(step='building the Mac host for the game\'s Oodle decoder'); env = dict(env, **oodle())
         host = Path(env['DM_OODLE_HOST'])
@@ -3394,7 +3479,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     def promote(derive, kind):
         nonlocal g, provisional, write_tables, env, promoted
         g, provisional, write_tables, promoted = derive(), True, True, kind; inputs[1] = True; inputs[2] = True
-        env = dict(env, DM_GAMES_DIR=os.pathsep.join([str(g.dir.parent), env.get('DM_GAMES_DIR', '')]), DM_GAMES_FIRST='1')
+        env = dict(env, DM_GAMES_DIR=gamemod.join_games_dir([g.dir.parent, *gamemod.extra_dirs(env)]), DM_GAMES_FIRST='1')
     if not write_tables and derive_dlc:
         dlckey = fingerprint(key, ('files', [Path(__file__)])) if key else None   # proof pins the comparison code as well as the registered tables and every split input
         if dlckey and reused(dlckf, dlckey) is not None:
@@ -3683,22 +3768,28 @@ def build_shaders(py, repo, sh, xlate, env, logs, g, pkg_key=None, mac=False, se
         misplaced.rename(cache / shader_cache.LEGACY)
     shader_cache.adopt(cache / 'cas', shader_cache.chain_file(cache, chain), say)
     out = sh / 'partial' if seen else sh / 'cache' if mac else ios
+    mac_lib, ios_lib = sh / 'cache' / f'b-{chain}', ios / f'b-{chain}'
     libs, kf, kmac = out / f'b-{chain}', ios / f'b-{chain}.key', out / 'key' if seen else sh / f'mac-b-{chain}.key'
     pso_pairs, geo_pairs = (side_table(g, sh / 'pkg', n) for n in SPLIT_SIDE_TABLES)   # the split's copies are shader inputs too (vs_pad, dmsh_chain.mesh_pairs)
     if pkg_key:
         PROG.set(step='checking the inputs')
         key = fingerprint(pkg_key, ('files', chain_files(repo)), translator_key(xlate), shader_profile_key(py, repo, env, g), ('files', [pso_pairs, geo_pairs]), *toolchain(repo, env),
                           {k: env.get(k) for k in ('XLATE_DEBUG', 'XLATE_REDUCED')}, *((seen,) if seen else ()), env=env)
-        note = next((n for k in ((kmac,) if seen else (kmac, kf) if mac else (kf,)) if (n := reused(k, key)) is not None), None)
+        # Each target checks only its own key; a full iOS reuse also checks that the shared Mac outputs (reflection/tables) match the iOS library.
+        note = reused(kmac if (seen or mac) else kf, key)
+        shared_ok = seen or mac or (
+            lib_head(ios_lib) is not None and lib_head(ios_lib) == lib_head(mac_lib)
+            and (not kmac.is_file() or reused(kmac, key) is not None)
+        )
         # the libraries are the last build's, so are tables that name their stamp; a missing or stale one is made from that build's Mac outputs, and without them the step runs again
         lost_pull = pull and not mac and not seen and shader_lib.left_out_pulling(libs)   # includes an image built before pulling libraries were kept by default
         if lost_pull: say('the app now needs the pulling vertex libraries, which this image left out: building them')
-        if shader_lib.has_library(libs) and note is not None and not lost_pull and (seen or chain_tables(py, repo, sh, env, logs, g, chain)):
+        if shader_lib.has_library(libs) and note is not None and not lost_pull and shared_ok and (seen or chain_tables(py, repo, sh, env, logs, g, chain)):
             if not seen: prune_stale_chains(sh, chain); prune_shader_cache(sh, chain); pack_libraries(sh, chain, None if mac else pull)   # folders from before this become the one file here
             PROG.end(f'{note}, reused (inputs unchanged)'); return out
     else: key = None
     rmtree(kmac)
-    if not mac: rmtree(kf)
+    if not seen and (not mac or key is None or reused(kf, key) is None): rmtree(kf)
     if seen: rmtree(out)   # what a run leaves is what it built; its keys are in partial-keys.txt
     # The Metal work follows from what the build produces: an iPhone build needs only the iOS libraries (the macOS
     # metallibs are about half of the compile and never enter the IPA), a Mac build only the Mac's, and a build that
@@ -4140,12 +4231,15 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     return f'cd {q(rd)} && ' + ' '.join(f'{k}={q(v)}' for k, v in renv.items()) + f' {q(host)} {q(patched)}' + (f' 2>&1 | tee {q(rd / "host.log")}' if partial else '')
 
 
+def games_dir_first(env, pdir):
+    """Prepend pdir to DM_GAMES_DIR in both os.environ and env so game.py, patch_nso.py, the shader tools, make and build_ipa.sh find the profile."""
+    os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = gamemod.join_games_dir([pdir, *gamemod.extra_dirs(), *gamemod.extra_dirs(env)])
+
+
 def merge_games_dir(env, dirs):
     """Ensure every profile root in dirs is on both os.environ and env DM_GAMES_DIR (and keep DM_GAMES_FIRST in sync)."""
-    have = [d for d in env.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
-    for d in [str(p) for p in dirs if p] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]:
-        if d not in have: have.append(d)
-    if have: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join(have)
+    joined = gamemod.join_games_dir([*gamemod.extra_dirs(env), *(p for p in dirs if p), *gamemod.extra_dirs()])
+    if joined: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = joined
     if os.environ.get('DM_GAMES_FIRST'): env['DM_GAMES_FIRST'] = os.environ['DM_GAMES_FIRST']
 
 
@@ -4852,7 +4946,7 @@ def _main(args, cleanup):
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
         # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         if force and gamemod.by_title(app, own):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
         g, provisional = gamemod.load(f'{app:016X}'), True
@@ -4945,7 +5039,7 @@ def _main(args, cleanup):
     if derived:   # the derived profile goes where a provisional one would, and every tool (game.py, make, build_ipa.sh) takes it first (DM_GAMES_FIRST)
         pdir = profile_folder(args, nsp_dir, app)
         disp = derive_profile(g, pdir / g.id, pkg_ver, dirs[pkg_ver], g.words('modules'), app, nup_label=nup_label)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
         g = gamemod.load(g.id)
         say(f'derived game profile for {pkg_ver} ({disp}): {g.dir}')
@@ -5046,7 +5140,13 @@ def _main(args, cleanup):
     if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
         PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
-    if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
+    dlc_uedec = not uedec and gfx == 'nvn' and _dlc_has_ue_archives(dlc_roms, game / 'ExeFS/main', repo)
+    if dlc_uedec: PROG.add(1)
+    if uedec or dlc_uedec:
+        decode_ue_shaders(repo, {v: dirs[v] for v in sv} if uedec else {}, pkg_ver, patched, work, env, logs, g,
+                          dlc_roms=dlc_roms, main_nso=game / 'ExeFS/main', base_romfs=rfs.source(dirs[pkg_ver]))
+        if dlc_roms and (work / 'aoc_ue_shaders').is_dir():
+            env = dict(env, DM_AOC_UE_SHADERS=str(work / 'aoc_ue_shaders'))
     sh = work / 'shader'
     if gfx == 'none':
         ios = sh
@@ -5091,7 +5191,7 @@ def _main(args, cleanup):
             # while keeping derived=False so registered build status and strict unreadable-file checks remain in effect.
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             write_tables = True
@@ -5101,7 +5201,7 @@ def _main(args, cleanup):
             derived = reason
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             say(f'{derived}: using a shader-only derived profile at {g.dir}; registered module fixes are preserved')

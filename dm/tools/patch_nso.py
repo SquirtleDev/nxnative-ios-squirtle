@@ -141,9 +141,20 @@ else:
 SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
-# Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
+# Profiles outside the repository (DM_GAMES_DIR, matching dm/games/game.py parse_games_dir; kept self-contained here for registry AST tests) may have a
 # patches.py of their own builds too; they are loaded after the repository's, under the same rule (a build ID claimed twice stops the rewrite)
-PATCH_FILES += [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
+def _extra_games_dirs():
+    val = os.environ.get('DM_GAMES_DIR', '')
+    if not val: return []
+    if val.startswith('['):
+        import json
+        try: items = json.loads(val)
+        except ValueError: items = None
+        if isinstance(items, list) and all(isinstance(p, str) for p in items):
+            return [p for p in items if p]
+    if os.pathsep in val and os.path.isdir(val): return [val]
+    return [d for d in val.split(os.pathsep) if d]
+PATCH_FILES += [p for d in _extra_games_dirs() for p in sorted(glob.glob(os.path.join(glob.escape(d), '*', 'patches.py')))]
 patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
@@ -159,7 +170,7 @@ def load_patches():
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
                 if os.path.basename(path) in SHARED: continue
                 profile = os.path.basename(os.path.dirname(path))
-                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+                roots = [os.path.join(os.path.dirname(os.path.abspath(__file__)), '../games')] + _extra_games_dirs()
                 profile_dir = next((os.path.join(root, profile) for root in roots if os.path.isdir(os.path.join(root, profile))), None)
                 if profile_dir and os.path.realpath(os.path.dirname(path)) != os.path.realpath(profile_dir): continue
                 if getattr(m, kind, {}): table[profile] = getattr(m, kind)   # repository rules win for derived profiles; otherwise use the first external root
@@ -251,7 +262,10 @@ if FPS_CUTS and (HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP):
 if FPS_CUTS and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
     print(f'[RED] {NAME}: fps_60 timing page is out of range; keeping the original timing')
     FPS_CUTS = []
-if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS:
+HAS_STUB_SCRATCH = any(r.get('scratch') for r, *_ in STUB_MATCHES + SHARED_STUB_MATCHES)
+if HAS_STUB_SCRATCH and TIMING_PAGE - min(0, PATCH_OFF) >= 1 << 32:
+    sys.exit(f'[RED] {NAME}: stub scratch page is out of range')
+if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP or FPS_CUTS or HAS_STUB_SCRATCH:
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -287,6 +301,14 @@ if lanoire_why:
 else:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_float(bytes(IMG), TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, None, '')
 FPS_TARGET_F32 = FPS_TARGET_PTR is not None
+FPS_TARGET_COPIES, FPS_LOW_RATE_FLAG = 1, None
+if NAME == 'main' and not fps_target_why:
+    anvil_lim, anvil_why = fps_target.find_anvil_limiter(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if anvil_why:
+        fps_target_why = anvil_why
+        if anvil_lim:
+            FPS_TARGET_PTR, FPS_TARGET_FIELD, FPS_LOW_RATE_FLAG, FPS_TARGET_COPIES = anvil_lim
+            FPS_TARGET_F32 = True
 if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
@@ -294,6 +316,11 @@ elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[
 FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
                    if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
 if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
+FPS_MODE_U8, fps_mode_why = (
+    fps_target.find_katana_fps_mode(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+    if NAME == 'main' and not HAS_FRAME_STEP and FPS_INTERVAL_U8 is None else (None, ''))
+if FPS_MODE_U8 is not None: print(f'{NAME}: {fps_mode_why} (fps_target.py)')
+elif fps_mode_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_mode_why[6:]}: the host cannot write it')
 FROMSOFT_FLIPPER_TABLE, FROMSOFT_FLIPPER_COUNT, fromsoft_flipper_why = (
     fps_target.fromsoft_flipper_table(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
     if NAME == 'main' and not HAS_FRAME_STEP else (None, 0, ''))
@@ -379,6 +406,14 @@ import monolith_region
 MONOLITH_REGION, MONOLITH_REGION_COUNT, monolith_region_why = monolith_region.find(bytes(IMG), TEXT_END) if NAME == 'main' else (None, 0, '')
 if MONOLITH_REGION is not None: print(f'{NAME}: {monolith_region_why}')
 elif monolith_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {monolith_region_why[6:]}: its 60 GB reservation stays and fails on iOS')
+
+# ---- Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (main: dm/tools/re_engine_region.py) ----
+# Observation gate OBS_RE_ENGINE_REGION replaces all three immediate loads without replaying them: the host keeps native 32 GB / 16 GB on Mac (128 GB),
+# scales to alias_room() on entitled iOS (16 GB probed alias -> ~8.34 GB VA + ~7.32 GB GPU cap), and uses 1.25 GB / 2.75 GB on unentitled 4.375 GB iOS or DM_KEEP_ALIAS_CUTS=1
+import re_engine_region
+RE_ENGINE_SITES, re_engine_why = re_engine_region.find(_match_image(), TEXT_END) if NAME == 'main' else (None, '')
+if RE_ENGINE_SITES is not None: print(f'{NAME}: {re_engine_why}')
+elif re_engine_why.startswith('[RED] '): print(f'[RED] {NAME}: {re_engine_why[6:]}: its 32 GB / 16 GB reservations stay and fail on iOS')
 
 # ---- Unreal's engine address region (main: dm/tools/ue_region.py finds the store of its size right before nninitStartup reserves it, without a build ID) ----
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
@@ -1649,7 +1684,7 @@ for off, oid, ow, why in obs:
 # who asked for it and how much of it is used. They only read registers. VammManager::AllocateAddressRegion(this, uintptr_t *out, size_t size): at its entry the size (x2) and the caller's
 # frames; at the one store of the region's address through out (copied from x1 in its prologue: str xA, [xB]) the address, A passed in the gate number's upper bits;
 # VammManager::FreeAddressRegion(this, address): at its entry. A build where one of them is not found that way gets none of them (logged); the host then has no region table
-OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29   # dm/host/dm.h
+OBS_UE_MALLOC, OBS_REGION_ASK, OBS_REGION_GOT, OBS_REGION_FREE, OBS_STDALLOC_INIT, OBS_UE_REGION, OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION = 21, 22, 23, 24, 25, 26, 27, 28, 29, 30   # dm/host/dm.h
 def region_gates():
     from nso_syms import defined
     sym = defined(IMG)
@@ -1714,10 +1749,22 @@ if MONOLITH_REGION is not None:
     check_exefs_conflict(MONOLITH_REGION, 4, f'Monolith allocator gate ({why})')
     assert MONOLITH_REGION not in kinds and not in_windows(MONOLITH_REGION), f'Monolith allocator gate conflicts with a rewrite site {MONOLITH_REGION:#x}'
     region_obs.append((MONOLITH_REGION, OBS_MONOLITH_REGION | MONOLITH_REGION_COUNT << 8, f'{struct.unpack_from("<I", IMG, MONOLITH_REGION)[0]:08x}', why))
+# Switch 2 RE Engine virtual allocator (32 GB) and GPU pool budget clamps (16 GB) (above): gates replace all three mov loads without replaying them; param = reg | (is_gpu_cap << 5)
+if RE_ENGINE_SITES is not None:
+    for key, is_gpu, label in (
+        ('va', 0, 'RE Engine Switch 2 virtual allocator size (32 GiB)'),
+        ('qmi_pre', 1, 'RE Engine Switch 2 startup GPU budget cap (16 GiB)'),
+        ('qmi_ret', 1, 'RE Engine Switch 2 GPU pool sizer cap (16 GiB)'),
+    ):
+        off, reg = RE_ENGINE_SITES[key]
+        why = f'{label}: x{reg} (hle_svc.c)'
+        check_exefs_conflict(off, 4, f'RE Engine allocator gate ({why})')
+        assert off not in kinds and not in_windows(off), f'RE Engine allocator gate conflicts with a rewrite site {off:#x}'
+        region_obs.append((off, OBS_RE_ENGINE_REGION | ((reg | (is_gpu << 5)) << 8), f'{struct.unpack_from("<I", IMG, off)[0]:08x}', why))
 for off, oid, ow, why in region_obs:
     check_exefs_conflict(off, 4, f'observation gate ({why})')
     if oid == OBS_UE_MALLOC and UE_PUBLISH: replay = emit_ue_malloc_publication
-    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION): replay = lambda: None   # callbacks write x0/xB, w5 and x0 directly
+    elif (oid & 0xff) in (OBS_SNOWDROP_POOLS, OBS_SNOWDROP_PAGES, OBS_MONOLITH_REGION, OBS_RE_ENGINE_REGION): replay = lambda: None   # callbacks write x0/xB, w5, x0, or xR directly
     else: replay = None
     use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
@@ -1860,12 +1907,20 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
+STUB_SCRATCH_CUR = TIMING_PAGE + 0x100
+def alloc_stub_scratch(size):
+    global STUB_SCRATCH_CUR
+    if not size: return 0
+    off = STUB_SCRATCH_CUR
+    STUB_SCRATCH_CUR += (size + 15) & ~15
+    assert STUB_SCRATCH_CUR <= TIMING_PAGE + 0x4000, f'{NAME}: stub scratch overflow ({STUB_SCRATCH_CUR - TIMING_PAGE:#x} > 0x4000)'
+    return off
 if BUILD_ID in STUBS:
     use_area(0)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why, 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=0, others={}, found=None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               base=0, others={}, found=None, scratch=0, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
     STUBS[BUILD_ID](st)
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1878,7 +1933,8 @@ elif STUB_MATCHES:
         st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                    put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                    address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                                   base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
+                                   fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
                                    state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
         rule['stub'](st)
         assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
@@ -1890,7 +1946,8 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
+                               base=base, others=others, found=found, scratch=alloc_stub_scratch(rule.get('scratch', 0)),
+                               fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 
@@ -2289,8 +2346,11 @@ with open(P('fixups.tsv'), 'w') as f:
     if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
+    if FPS_TARGET_COPIES > 1: f.write(f'# FPS_TARGET_COPIES\t{FPS_TARGET_COPIES:#x}\n')
+    if FPS_LOW_RATE_FLAG is not None: f.write(f'# FPS_LOW_RATE_FLAG\t{FPS_LOW_RATE_FLAG:#x}\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
+    if FPS_MODE_U8 is not None: f.write(f'# FPS_MODE_U8\t{FPS_MODE_U8:#x}\n')
     if FROMSOFT_FLIPPER_TABLE is not None: f.write(f'# FROMSOFT_FLIPPER_TABLE\t{FROMSOFT_FLIPPER_TABLE:#x}\n# FROMSOFT_FLIPPER_COUNT\t{FROMSOFT_FLIPPER_COUNT:#x}\n')   # FromSoftware CSFlipper frame-time table (fps_target.py)
     if NLG_LIMIT_MS is not None: f.write(f'# NLG_LIMIT_MS\t{NLG_LIMIT_MS:#x}\n')
     if CRITERION_TIMING is not None:

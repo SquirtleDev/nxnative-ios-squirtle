@@ -93,6 +93,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_rop_fc'], (221, 0x80000000))   # dmsh_abi.h DMSH_BLEND_ROUND_FC: BLEND_FC_DYNAMIC in the pair archive so hybrid stand-ins serve every ROP state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
             self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
+            self.assertEqual(po.HOST_CONSTANTS['dm_sb_fits'], (223, True))   # dmsh_abi.h DMSH_SB_FITS_FC: true in the pair/compute archive for eligible c[0] storage shaders (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -205,6 +206,28 @@ class Plan(unittest.TestCase):
             {'id_type': 'FunctionConstantIndex', 'id': {'data': 217}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
             {'id_type': 'FunctionConstantIndex', 'id': {'data': 221}, 'value_type': 'ConstantUInt', 'value': {'data': 0x80000000}},
         ])
+
+    def test_sb_fits_specialized_once_per_pair_and_kernel(self):
+        # Eligible c[0] storage shaders declare dm_sb_fits -> specialized True (one base per pulling pair, matching pre_fn and dm_sparse_off);
+        # SBUFU / SBUFQ shaders do not declare dm_sb_fits -> untouched.
+        fc = ('dm_border_off', 'dm_sb_fits')
+        self.shader('pull', {'pull': {'entry': 'main0'}, 'vertex_inputs': [{'location': 0}]}, {'_b': [('main0', fc)], '_bp': [('main0', fc)]})
+        self.shader('fs', {}, {'_b': [('main0', ('dm_border_off',))]})
+        self.shader('ks', {'stage': 'cs'}, {'_b': [('main0', fc)]})
+        bases, rest, _ = po.plan(self.d, CHAIN, [('pull', 'fs')], False)
+        pipes, _ = po.plan_compute(self.d, CHAIN, ['ks_b'])
+        self.assertEqual(rest, [])
+        self.assertEqual(bases, [('pull_bp', 'main0', 'fs_b', 'main0')])
+        self.assertEqual(pipes, [('ks_b', 'main0')])
+        j = po.script(self.d, bases, pipes)
+        specs = {s['label']: s['constant_values'] for s in j['function_descriptors']['specialized_function_descriptors']}
+        want_sb = [
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.BORDER_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+            {'id_type': 'FunctionConstantIndex', 'id': {'data': po.abi.SB_FITS_FC}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+        ]
+        self.assertEqual(specs['pull_bp.main0.host'], want_sb)
+        self.assertEqual(specs['ks_b.main0.host'], want_sb)
+        self.assertEqual(specs['fs_b.main0.host'], want_sb[:1])
 
     def test_a_specialized_function_after_the_first_has_a_library_of_its_own(self):   # metal-tt fails on it ("cannot find private metadata at offset '8'"): needs_cut
         both = [('main0', ('dm_border_off',)), ('main0_z', ('dm_border_off',))]
@@ -1107,14 +1130,20 @@ class Build(BuildCase):
         self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a')
         self.assertEqual(po.part_name('applegpu_g13s', 1, 4), 'applegpu_g13s-part-01-of-04.mtl4a')
         self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
-        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset is detected
-        m1, m2, bad = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a'
+        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset and files >= 4 GiB are detected
+        self.assertEqual(po.ARCHIVE_MAX_BYTES, 1 << 32)
+        self.assertLess(po.PART_BYTES, po.ARCHIVE_MAX_BYTES)
+        m1, m2, bad, over4g = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a', d / 'over4g.mtl4a'
         m1.write_bytes(self._fake_macho(2000, 1000))
         m2.write_bytes(self._fake_macho(2000, 1000))
         bad.write_bytes(self._fake_macho(2000, 1000, wrapped=True))
+        over4g.write_bytes(self._fake_macho(2000, 1000))
+        os.truncate(over4g, po.ARCHIVE_MAX_BYTES)
         self.assertEqual(po.pre_metallib_bytes(m1), 2000)
         self.assertTrue(po.macho_offsets_ok(m1))
         self.assertFalse(po.macho_offsets_ok(bad))
+        self.assertFalse(po.macho_offsets_ok(over4g))
+        over4g.unlink()
         with mock.patch.object(po, 'PART_BYTES', 10000), mock.patch.object(po, 'PART_OBJECT_BYTES', 3000), mock.patch.object(po, 'PART_PIPELINES', 100):
             self.assertEqual([[p.stem for p in c] for c in po.parts_of([m1, m2], [1, 1])], [['m1'], ['m2']])
 
