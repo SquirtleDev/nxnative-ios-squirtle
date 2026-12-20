@@ -1468,25 +1468,24 @@ jobs:
                   if key in values:
                       if key in seen:
                           continue
-                      while len(fields) < 2:
-                          fields.append("")
-                      fields[1] = values[key]
-                      if len(fields) >= 3:
-                          fields[2] = "ACT tested workflow profile"
-                      else:
-                          fields.append("ACT tested workflow profile")
-                      result.append("\t".join(fields))
+                      # game.py joins every column into the value, so numeric
+                      # keys must be plain 2-column rows (no comment column);
+                      # dropping extra fields also repairs profiles an older
+                      # workflow wrote with a trailing comment column.
+                      result.append(f"{key}\t{values[key]}")
                       seen.add(key)
                   else:
                       result.append(line)
               for key, value in values.items():
                   if key not in seen:
-                      result.append(f"{key}\t{value}\tACT tested workflow profile")
+                      result.append(f"{key}\t{value}")
               path.write_text("\n".join(result) + "\n", encoding="utf-8")
               actual = {}
               for line in path.read_text(encoding="utf-8").splitlines():
                   fields = line.split("\t")
                   if len(fields) >= 2 and fields[0] in values:
+                      if len(fields) != 2:
+                          raise SystemExit(f"{fields[0]} row in {path} has {len(fields)} columns; numeric profile keys must be plain 2-column rows")
                       actual[fields[0]] = fields[1].strip().lower()
               for key, value in values.items():
                   if actual.get(key) != value:
@@ -1554,11 +1553,19 @@ jobs:
           if not game_py.is_file():
               raise SystemExit(f"Required NXNative source is missing: {game_py}")
           source = game_py.read_text(encoding="utf-8")
+          # Robust parse: take the first whitespace-separated token so a
+          # profile row carrying a stray comment column still parses.
+          old_parse = 'int(g.get("node_area", "0x3e00000"), 0)'
+          new_parse = 'int(g.get("node_area", "0x3e00000").split()[0], 0)'
+          if old_parse in source:
+              source = source.replace(old_parse, new_parse, 1)
+              compile(source, str(game_py), "exec")
+              game_py.write_text(source, encoding="utf-8")
           if "DM_GAME_NODE_AREA" not in source:
               anchors = [line for line in source.splitlines() if "DM_GAME_STDALLOC_CAP" in line]
               if len(anchors) != 1:
                   raise SystemExit("Unexpected game.py header layout; refusing to patch an unverified source revision")
-              add = "         f'#define DM_GAME_NODE_AREA {int(g.get(\"node_area\", \"0x3e00000\"), 0):#x}ull',   # the SDK address-region node area at the alias region's start (hle_svc.c alias_room): 62 MB with the SDK-wide cut, ~1 GB where no reviewed sdk_patches.py rule covers the SDK build"
+              add = "         f'#define DM_GAME_NODE_AREA {int(g.get(\"node_area\", \"0x3e00000\").split()[0], 0):#x}ull',   # the SDK address-region node area at the alias region's start (hle_svc.c alias_room): 62 MB with the SDK-wide cut, ~1 GB where no reviewed sdk_patches.py rule covers the SDK build"
               source = source.replace(anchors[0], anchors[0] + "\n" + add, 1)
               compile(source, str(game_py), "exec")
               game_py.write_text(source, encoding="utf-8")
@@ -1600,25 +1607,25 @@ jobs:
                   if key in values:
                       if key in seen:
                           continue
-                      while len(fields) < 2:
-                          fields.append("")
-                      fields[1] = values[key]
-                      if len(fields) >= 3:
-                          fields[2] = "PixARK SDK 6 node area (workflow)"
-                      else:
-                          fields.append("PixARK SDK 6 node area (workflow)")
-                      result.append("\t".join(fields))
+                      # Plain 2-column row only: game.py joins all columns
+                      # into the value, so a comment column breaks int()
+                      # parsing. Dropping extra fields repairs the bad
+                      # node_area row an earlier workflow already wrote
+                      # into the reused workspace profile.
+                      result.append(f"{key}\t{values[key]}")
                       seen.add(key)
                   else:
                       result.append(line)
               for key, value in values.items():
                   if key not in seen:
-                      result.append(f"{key}\t{value}\tPixARK SDK 6 node area (workflow)")
+                      result.append(f"{key}\t{value}")
               path.write_text("\n".join(result) + "\n", encoding="utf-8")
               actual = {}
               for line in path.read_text(encoding="utf-8").splitlines():
                   fields = line.split("\t")
                   if len(fields) >= 2 and fields[0] in values:
+                      if len(fields) != 2:
+                          raise SystemExit(f"{fields[0]} row in {path} has {len(fields)} columns; numeric profile keys must be plain 2-column rows")
                       actual[fields[0]] = fields[1].strip().lower()
               for key, value in values.items():
                   if actual.get(key) != value:
