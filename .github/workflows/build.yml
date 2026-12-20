@@ -40,6 +40,10 @@ name: "Universal Build"
 permissions:
   contents: read
 
+concurrency:
+  group: universal-build-${{ inputs.drive_folder_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: xcode-27
@@ -102,6 +106,31 @@ jobs:
               if uepak.count(old_read_at) != 1:
                   raise SystemExit("Unexpected uepak.py read_at layout; refusing to patch an unverified source revision")
               uepak = uepak.replace(old_read_at, new_read_at, 1)
+          # Pak versions 3 (UE4 early), 7 (UE 4.21, e.g. PixARK) and 10 (UE 4.26)
+          # were missing: footer() rejected them, so ue_legacy_jobs silently
+          # skipped every pak and the shader split found no shaders.
+          if "UNIVERSAL_BUILD_PAK_V3_V7_V10_FIX" not in uepak:
+              import re as _re
+              uepak, _n = _re.subn(r"LEGACY_FOOTER = \(4, 5, 6\)[^\n]*",
+                  "LEGACY_FOOTER = (3, 4, 5, 6, 7)  # UNIVERSAL_BUILD_PAK_V3_V7_V10_FIX", uepak, count=1)
+              if _n != 1: raise SystemExit("Unexpected LEGACY_FOOTER layout; refusing to patch")
+              old_footer = (
+                  "    if ver in LEGACY_FOOTER:\n"
+                  "        f.seek(-0x2d, 2); ft = f.read(0x2d); ioff, isz = struct.unpack_from('<QQ', ft, 9)\n"
+                  "        enc, methods = ft[0], [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)]\n"
+              )
+              new_footer = (
+                  "    if ver in LEGACY_FOOTER:\n"
+                  "        lead = 16 if ver == 7 else 0  # v7 key GUID; v3 has no encrypted-index flag\n"
+                  "        f.seek(-(0x2c + lead + (ver > 3)), 2); ft = f.read(0x2c + lead + (ver > 3))\n"
+                  "        ioff, isz = struct.unpack_from('<QQ', ft, lead + (ver > 3) + 8)\n"
+                  "        enc, methods = (ft[lead] if ver > 3 else 0), [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)]\n"
+              )
+              if uepak.count(old_footer) != 1: raise SystemExit("Unexpected uepak footer layout; refusing to patch")
+              uepak = uepak.replace(old_footer, new_footer, 1)
+              uepak = uepak.replace("if ver not in (*LEGACY, 11, 12):", "if ver not in (*LEGACY, 10, 11, 12):", 1)
+              uepak = uepak.replace("encrypted=e, block_size=bsz,", "encrypted=e & 1, deleted=bool(e & 2), block_size=bsz,", 1)
+              uepak = uepak.replace("if ver in (5, 6, 8, 9):", "if ver in (3, 5, 6, 7, 8, 9):", 1)
           compile(uepak, str(uepak_path), "exec")
           uepak_path.write_text(uepak, encoding="utf-8")
 
@@ -933,7 +962,7 @@ jobs:
 
           params = {
               "q": "'%s' in parents and trashed=false" % folder.replace("'", "\\'"),
-              "fields": "nextPageToken,files(id,name,appProperties,modifiedTime)",
+              "fields": "nextPageToken,files(id,name,size,md5Checksum,appProperties,modifiedTime)",
               "pageSize": 1000,
               "orderBy": "modifiedTime desc",
               "supportsAllDrives": "true",
@@ -980,8 +1009,16 @@ jobs:
                   "choose a separate output folder."
               )
 
+          matching_romfs = next((item for item in romfs_files
+              if item.get("appProperties", {}).get("nxnative_title_id") == title_id
+              and item.get("appProperties", {}).get("nxnative_inputs_hash") == os.environ["INPUTS_HASH"]
+              and item.get("appProperties", {}).get("nxnative_romfs_mode") == "split"
+              and item.get("appProperties", {}).get("nxnative_build_type") == os.environ["BUILD_TYPE"]), {})
           outputs = Path(os.environ["GITHUB_OUTPUT"])
           with outputs.open("a", encoding="utf-8") as stream:
+              stream.write(f"romfs_file_id={matching_romfs.get('id', '')}\n")
+              stream.write(f"romfs_size={matching_romfs.get('size', '')}\n")
+              stream.write(f"romfs_md5={matching_romfs.get('md5Checksum', '')}\n")
               stream.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
               stream.write(f"romfs_metadata_match={'true' if metadata_match else 'false'}\n")
               stream.write(f"existing_ipa_detected={'true' if ipa_files else 'false'}\n")
@@ -1109,12 +1146,15 @@ jobs:
               "nxnative_build_type": build_type,
               "nxnative_romfs_mode": "split",
               "nxnative_source_commit": source_commit,
-              "nxnative_workspace_cache_version": "1",
+              "nxnative_workspace_cache_version": "2",
           }
           named_candidates = [f for f in found if f.get("name") == name]
           tagged_matches = [
               f for f in named_candidates
               if all(f.get("appProperties", {}).get(k) == v for k, v in expected.items())
+              or all(f.get("appProperties", {}).get(k) == v for k, v in expected.items()
+                     if k != "nxnative_workspace_cache_version")
+                 and f.get("appProperties", {}).get("nxnative_workspace_cache_version") in ("1", "2")
           ]
           # The deterministic name carries title, build type, package hash and
           # source commit. Accept an exact-name candidate even when old appProperties
@@ -1197,6 +1237,9 @@ jobs:
           WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
           STAGED_WORK_DIR: ${{ runner.temp }}/nxnative-universal/nxnative-workspace.restore
           ARCHIVE_PATH: ${{ runner.temp }}/nxnative-universal/workspace-cache.tar.zst
+          ROMFS_FILE_ID: ${{ steps.drive-outputs.outputs.romfs_file_id }}
+          ROMFS_SIZE: ${{ steps.drive-outputs.outputs.romfs_size }}
+          ROMFS_MD5: ${{ steps.drive-outputs.outputs.romfs_md5 }}
         run: |
           set -euo pipefail
           ORIGINAL_EXISTS=false
@@ -1274,10 +1317,40 @@ jobs:
               "build_type": os.environ["BUILD_TYPE"],
               "romfs_mode": "split",
               "source_commit": os.environ["SOURCE_COMMIT"],
-              "cache_version": 1,
           }
-          if any(manifest.get(k) != v for k, v in expected.items()):
+          if any(manifest.get(k) != v for k, v in expected.items()) or manifest.get("cache_version") not in (1, 2):
               raise SystemExit(f"Workspace cache manifest mismatch: {manifest!r}")
+          # v2 archives exclude RomFS.img (already on Drive as the split output):
+          # pull it from Drive and inject it, so extraction/shader stages reuse
+          # their fingerprints and only the IPA build runs.
+          romfs_rel = manifest.get("romfs_relpath", "")
+          if manifest.get("cache_version") == 2 and romfs_rel:
+              target = work / romfs_rel
+              if not target.is_file():
+                  if not os.environ.get("ROMFS_FILE_ID"):
+                      raise SystemExit("Workspace cache v2 needs the matching Drive RomFS.img, but none was validated")
+                  import hashlib, time, urllib.parse, urllib.request
+                  form = urllib.parse.urlencode({
+                      "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+                      "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+                      "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+                      "grant_type": "refresh_token",
+                  }).encode()
+                  with urllib.request.urlopen(urllib.request.Request("https://oauth2.googleapis.com/token", data=form), timeout=60) as r:
+                      token = json.load(r)["access_token"]
+                  url = "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % urllib.parse.quote(os.environ["ROMFS_FILE_ID"], safe="")
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  digest = hashlib.md5(); total = 0
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer " + token}), timeout=1800) as r, target.open("wb") as out:
+                      while chunk := r.read(8 * 1024 * 1024):
+                          out.write(chunk); digest.update(chunk); total += len(chunk)
+                  if os.environ.get("ROMFS_SIZE") and total != int(os.environ["ROMFS_SIZE"]):
+                      raise SystemExit(f"Drive RomFS.img size mismatch: got {total}")
+                  if os.environ.get("ROMFS_MD5") and digest.hexdigest().lower() != os.environ["ROMFS_MD5"].strip().lower():
+                      raise SystemExit("Drive RomFS.img MD5 does not match Drive metadata")
+                  if manifest.get("romfs_size") and total != int(manifest["romfs_size"]):
+                      raise SystemExit("Drive RomFS.img does not match the workspace cache manifest size")
+                  print(f"Injected Drive RomFS.img into workspace: {total:,} bytes; MD5 {digest.hexdigest()}")
           versions = [p for p in (work / "extract").glob("*") if (p / "ExeFS").is_dir() and (p / "RomFS.img").is_file() and (p / "RomFS.img").stat().st_size > 0]
           if not versions: raise SystemExit("Workspace cache is missing extract/<version>/ExeFS and RomFS.img")
           manifest_path.unlink()
@@ -1817,18 +1890,24 @@ jobs:
           "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
           import json, os
           from pathlib import Path
+          work = Path(os.environ["WORK_DIR"])
+          romfs = sorted(work.glob("extract/*/RomFS.img"))
           manifest = {
               "title_id": os.environ["TITLE_ID"],
               "inputs_hash": os.environ["INPUTS_HASH"],
               "build_type": os.environ["BUILD_TYPE"],
               "romfs_mode": "split",
               "source_commit": os.environ["SOURCE_COMMIT"],
-              "cache_version": 1,
+              "cache_version": 2,
+              # RomFS.img stays on Drive as the split output; restore re-injects it.
+              "romfs_relpath": str(romfs[-1].relative_to(work)) if romfs else "",
+              "romfs_size": romfs[-1].stat().st_size if romfs else 0,
           }
-          path = Path(os.environ["WORK_DIR"]) / "workspace-cache-manifest.json"
+          path = work / "workspace-cache-manifest.json"
           path.write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+          print(f"Workspace cache v2: RomFS.img excluded ({manifest['romfs_size']:,} bytes stay on Drive)")
           PY
-          tar -cf - -C "$WORK_DIR" . | zstd -T0 -3 -o "$ARCHIVE_PATH"
+          tar --exclude='./extract/*/RomFS.img' -cf - -C "$WORK_DIR" . | zstd -T0 -3 -o "$ARCHIVE_PATH"
           rm -f "$WORK_DIR/workspace-cache-manifest.json"
           zstd -t "$ARCHIVE_PATH"
           test -s "$ARCHIVE_PATH"
@@ -2270,7 +2349,7 @@ jobs:
                   "nxnative_build_type": BUILD_TYPE,
                   "nxnative_romfs_mode": "split",
                   "nxnative_source_commit": os.environ["SOURCE_COMMIT"],
-                  "nxnative_workspace_cache_version": "1",
+                  "nxnative_workspace_cache_version": "2",
               }
               try:
                   upload_replace(archive_path, archive_name, archive_props)
