@@ -1509,6 +1509,136 @@ jobs:
           print("Existing profiles patched: " + (", ".join(patched) if patched else "none; profile_guess.py will apply these when generating the provisional profile"))
           PY
 
+      - name: Apply PixARK SDK 6 node-area profile (only for its Title ID)
+        if: steps.detect-game.outputs.title_id == '0100CC700B2B4000'
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+
+          # PixARK (SDK 6.4.0, Unreal) dies in nninitStartup: no reviewed
+          # sdk_patches.py rule covers SDK 6's VammManager, so its address-region
+          # node area stays ~1 GB, while the host's alias_room() assumed the
+          # 62 MB cut and gave Unreal's engine region 4.06 GB of a 4.375 GB
+          # alias region -- AllocateAddressRegion cannot place it past the
+          # 1 GB node area and nninitStartup exits (Break#1). Tell the host the
+          # real node area (profile key node_area) so the engine region is
+          # sized to fit: alias - 1 GB node area - 256 MB later regions.
+          title_id = os.environ["TITLE_ID"].strip().upper()
+          if title_id != "0100CC700B2B4000":
+              raise SystemExit("Refusing to apply PixARK node-area values to another game.")
+          repo = Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative"
+
+          def patch_file(path, old, new, marker):
+              if not path.is_file():
+                  raise SystemExit(f"Required NXNative source is missing: {path}")
+              source = path.read_text(encoding="utf-8")
+              if marker in source:
+                  return
+              if source.count(old) != 1:
+                  raise SystemExit(f"Unexpected layout in {path}; refusing to patch an unverified source revision")
+              path.write_text(source.replace(old, new, 1), encoding="utf-8")
+
+          patch_file(
+              repo / "dm/host/hle_svc.c",
+              "    uint64_t reach = 0x3e00000;   // the node area with the SDK-wide cut (sdk_patches.py); a build without it keeps 1 GB, and a 12 GB request fails there as before",
+              "    uint64_t reach = DM_GAME_NODE_AREA;   // the SDK's node area at the alias region's start: 62 MB with the SDK-wide cut (sdk_patches.py), ~1 GB on an SDK build no reviewed rule covers (profile key node_area, game.py)",
+              "DM_GAME_NODE_AREA",
+          )
+          game_py = repo / "dm/games/game.py"
+          if not game_py.is_file():
+              raise SystemExit(f"Required NXNative source is missing: {game_py}")
+          source = game_py.read_text(encoding="utf-8")
+          if "DM_GAME_NODE_AREA" not in source:
+              anchors = [line for line in source.splitlines() if "DM_GAME_STDALLOC_CAP" in line]
+              if len(anchors) != 1:
+                  raise SystemExit("Unexpected game.py header layout; refusing to patch an unverified source revision")
+              add = "         f'#define DM_GAME_NODE_AREA {int(g.get(\"node_area\", \"0x3e00000\"), 0):#x}ull',   # the SDK address-region node area at the alias region's start (hle_svc.c alias_room): 62 MB with the SDK-wide cut, ~1 GB where no reviewed sdk_patches.py rule covers the SDK build"
+              source = source.replace(anchors[0], anchors[0] + "\n" + add, 1)
+              compile(source, str(game_py), "exec")
+              game_py.write_text(source, encoding="utf-8")
+          fixture = repo / "dm/host/tests/memory_profile/game_profile.h"
+          if fixture.is_file():
+              patch_file(
+                  fixture,
+                  "#define DM_GAME_STDALLOC_CAP UINT64_C(0)\n",
+                  "#define DM_GAME_STDALLOC_CAP UINT64_C(0)\n#define DM_GAME_NODE_AREA UINT64_C(0x3e00000)\n",
+                  "DM_GAME_NODE_AREA",
+              )
+
+          source_path = repo / "dm/games/profile_guess.py"
+          if not source_path.is_file():
+              raise SystemExit(f"NXNative profile source is missing: {source_path}")
+          source = source_path.read_text(encoding="utf-8")
+          if "def guess(F, hooks=None):" not in source:
+              raise SystemExit("Unexpected profile_guess.py layout; refusing unsafe patch")
+          marker = "# WORKFLOW_PIXARK_NODE_AREA_OVERRIDE_V1"
+          if marker not in source:
+              source += (
+                  "\n\n" + marker + "\n"
+                  "_NX_PIXARK_ORIGINAL_GUESS = guess\n"
+                  "def guess(F, hooks=None):\n"
+                  "    profile = _NX_PIXARK_ORIGINAL_GUESS(F, hooks)\n"
+                  "    profile['node_area'] = ('0x40000000', 'PixARK SDK 6: no reviewed node-area cut, ~1 GB node area stays')\n"
+                  "    return profile\n"
+              )
+              compile(source, str(source_path), "exec")
+              source_path.write_text(source, encoding="utf-8")
+
+          values = {"node_area": "0x40000000"}
+          def patch_profile(path):
+              lines = path.read_text(encoding="utf-8").splitlines()
+              result, seen = [], set()
+              for line in lines:
+                  fields = line.split("\t")
+                  key = fields[0] if fields else ""
+                  if key in values:
+                      if key in seen:
+                          continue
+                      while len(fields) < 2:
+                          fields.append("")
+                      fields[1] = values[key]
+                      if len(fields) >= 3:
+                          fields[2] = "PixARK SDK 6 node area (workflow)"
+                      else:
+                          fields.append("PixARK SDK 6 node area (workflow)")
+                      result.append("\t".join(fields))
+                      seen.add(key)
+                  else:
+                      result.append(line)
+              for key, value in values.items():
+                  if key not in seen:
+                      result.append(f"{key}\t{value}\tPixARK SDK 6 node area (workflow)")
+              path.write_text("\n".join(result) + "\n", encoding="utf-8")
+              actual = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  fields = line.split("\t")
+                  if len(fields) >= 2 and fields[0] in values:
+                      actual[fields[0]] = fields[1].strip().lower()
+              for key, value in values.items():
+                  if actual.get(key) != value:
+                      raise SystemExit(f"Could not apply {key}={value} in {path}")
+
+          candidates = [
+              repo / "dm/games" / title_id / "game.tsv",
+              Path(os.environ["WORK_DIR"]) / "profile" / title_id / "game.tsv",
+              Path(os.environ["GAME_DIR"]) / f"{title_id}_build" / "profile" / title_id / "game.tsv",
+          ]
+          patched = []
+          for profile in candidates:
+              if profile.is_file():
+                  patch_profile(profile)
+                  patched.append(str(profile))
+          print("PixARK-only profile values:")
+          print("  node_area = 0x40000000 (SDK 6 node area uncut; engine region sized to fit past it)")
+          print("Existing profiles patched: " + (", ".join(patched) if patched else "none; profile_guess.py will apply these when generating the provisional profile"))
+          PY
+
       - name: Build detected game IPA
         id: build-ipa
         working-directory: nxnative
