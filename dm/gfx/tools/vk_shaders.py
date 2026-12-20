@@ -25,6 +25,7 @@
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
+# The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
 # Output: <out>/vk/vk_shaders.metallib (and vk_shaders.1.metallib ... when there are more than DM_VK_LIB_SHADERS shaders) and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
@@ -44,6 +45,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
+FSL_MAGIC = b'@FSL'
+FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 GODOT_CACHE = b'GDSC'   # Godot's shader cache file (ShaderRD): its header, then the variants' binaries
@@ -128,6 +131,25 @@ def ucfb_modules(f):
                 if len(data) == size and whole_module(data, 0, size): yield start, data
 
 
+def fsl_modules(data):
+    """Read SPIR-V derivatives from a The Forge @FSL shader binary."""
+    if len(data) < 36 or data[:4] != FSL_MAGIC: return
+    count = struct.unpack_from('<I', data, 4)[0]
+    if not count: return
+    for header_size in FSL_HEADER_SIZES:
+        table_end = header_size + 24 * count
+        if table_end > len(data): continue
+        entries = [struct.unpack_from('<QQQ', data, header_size + 24 * i) for i in range(count)]
+        pos = table_end
+        if any(offset < pos or (pos := offset + size) > len(data) for _, offset, size in entries):
+            continue
+        modules = [(offset, data[offset:offset + size]) for _, offset, size in entries
+                   if whole_module(data, offset, offset + size)]
+        if modules:
+            yield from modules
+            return
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -138,6 +160,7 @@ def shader_inputs(root):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
+            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(GODOT_CACHE) and p.endswith('.vulkan.cache'): yield p, 'godot'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
@@ -181,6 +204,9 @@ def embedded_modules(path, kind):
             return
         data = f.read()
     if kind == 'godot': yield from godot_modules(data); return
+    if kind == 'fsl':
+        yield from fsl_modules(data)
+        return
     if kind == 'nso': data = nso.load(data, path).image
     yield from bgfx_modules(data)
 
@@ -576,21 +602,28 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             count[pair] = dims[0]   # arrays occupy consecutive slots in a descriptor set
     pcs = refl.get('push_constants', [])
     if len(pcs) > 1: red(f'{path}: {len(pcs)} push constant blocks')
+    # Each decorated SPIR-V variable needs its own Metal slot / argument-buffer ID even when multiple
+    # variables alias the same Vulkan (set, binding) (legal in SPIR-V; Metal rejects duplicate indices).
+    vars_ = []
+    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0), t[0])):
+        if 'binding_at' not in d: continue
+        pair = (d.get('set', 0), d['binding'])
+        kind = by_pair.get(pair)
+        if not kind: continue   # declared but unused: spirv-cross drops it
+        vars_.append((vid, pair, kind, count[pair], d['binding_at']))
     # Keep sets discrete until their combined per-stage bindings exceed Apple's Metal limits; moving a set costs a buffer slot.
     set_counts = {}
-    dynamic_sets = {pair[0] for pair, kind in by_pair.items() if kind in ('u', 'b')}
-    for pair, kind in by_pair.items():
+    dynamic_sets = {pair[0] for _, pair, kind, _, _ in vars_ if kind in ('u', 'b')}
+    for _, pair, kind, n, _ in vars_:
         per_set = set_counts.setdefault(pair[0], {'buffer': 0, 'texture': 0, 'sampler': 0})
-        n = count[pair]
         if kind in ('u', 'b'): per_set['buffer'] += n
         if kind in ('t', 'c'): per_set['texture'] += n
         if kind in ('s', 'c'): per_set['sampler'] += n
     argsets = []
     def binding_totals():
         totals = {'buffer': int(bool(pcs)), 'texture': 0, 'sampler': 0}
-        for pair, kind in by_pair.items():
+        for _, pair, kind, n, _ in vars_:
             if pair[0] in argsets: continue
-            n = count[pair]
             if kind in ('u', 'b'): totals['buffer'] += n
             if kind in ('t', 'c'): totals['texture'] += n
             if kind in ('s', 'c'): totals['sampler'] += n
@@ -612,31 +645,28 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     argsets.sort()
     # Vulkan descriptor arrays consume one binding. In a Metal argument buffer each element needs its own ID.
     arg_ids, next_id = {}, dict.fromkeys(argsets, 0)
-    for pair in sorted(count):
+    for vid, pair, _, n, _ in vars_:
         s, _ = pair
         if s not in next_id: continue
-        arg_ids[pair] = next_id[s]
-        next_id[s] += count[pair]
-    slots, nxt, res = {}, {'buffer': 0, 'texture': 0, 'sampler': 0}, []
-    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0))):
-        if 'binding_at' not in d: continue
-        pair = (d.get('set', 0), d['binding'])
-        kind = by_pair.get(pair)
-        if not kind: continue   # declared but unused: spirv-cross drops it
-        if pair in arg_ids:
-            words[d['binding_at']] = arg_ids[pair]
+        arg_ids[vid] = next_id[s]
+        next_id[s] += n
+    nxt, res = {'buffer': 0, 'texture': 0, 'sampler': 0}, []
+    for vid, pair, kind, k, binding_at in vars_:
+        if vid in arg_ids:
+            words[binding_at] = arg_ids[vid]
             continue
-        if pair in slots: n = slots[pair]
+        if kind == 'c':
+            n = max(nxt['texture'], nxt['sampler'])
+            nxt['texture'] = nxt['sampler'] = n + k
         else:
-            cls, k = SLOT_CLASS[kind], count[pair]; n = nxt[cls]; nxt[cls] += k
-            if kind == 'c': nxt['sampler'] = max(nxt['sampler'], n + k)
-            slots[pair] = n; res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
-        words[d['binding_at']] = n
+            cls = SLOT_CLASS[kind]; n = nxt[cls]; nxt[cls] += k
+        res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
+        words[binding_at] = n
     pc_slot = nxt['buffer'] if pcs else None
     if pcs: nxt['buffer'] += 1
     ab_slot = {}
     for s in argsets: ab_slot[s] = nxt['buffer']; nxt['buffer'] += 1
-    dyn = [p for p in sorted(count) if p[0] in argsets and by_pair[p] in ('u', 'b')]
+    dyn = [(vid, pair) for vid, pair, kind, _, _ in vars_ if pair[0] in argsets and kind in ('u', 'b')]
     dyn_slot = None
     if dyn: dyn_slot = nxt['buffer']; nxt['buffer'] += 1
     if any(nxt[cls] > limit for cls, limit in METAL_BINDING_LIMITS.items()): red(f'{path}: resource slots exceeded {nxt}')
@@ -653,7 +683,7 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         cmd += ['--msl-argument-buffers', '--msl-argument-buffer-tier', '1']
         for s in range(8):
             if s not in argsets: cmd += ['--msl-discrete-descriptor-set', str(s)]
-        for s, b in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[s, b])]
+        for vid, (s, _) in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[vid])]
     if stage in ('vert', 'tese'): cmd.append('--flip-vert-y')
     if stage == 'tesc': cmd.append('--msl-multi-patch-workgroup')
     if stage == 'tese': cmd.append('--msl-raw-buffer-tese-input')
@@ -683,15 +713,17 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         names = {}   # (set, member name) → argument-buffer ID
         for s, body in re.findall(r'struct spvDescriptorSetBuffer(\d+)\s*\{(.*?)\};', src, re.S):
             for name, i in re.findall(r'(\w+)\s+\[\[id\((\d+)\)\]\]', body): names[(int(s), name)] = int(i)
-        by_arg_id = {(s, i): b for (s, b), i in arg_ids.items()}
+        by_arg_id = {(pair[0], arg_ids[vid]): pair[1] for vid, pair, _, _, _ in vars_ if vid in arg_ids}
         for s in argsets:
             if not param(rf'spvDescriptorSet{s}', ab_slot[s]): continue   # the shader uses nothing of the set
             ids = {i for (t, _), i in names.items() if t == s}
-            for p, i in arg_ids.items():
+            for vid, p, kind, k, _ in vars_:
+                if vid not in arg_ids: continue
+                i = arg_ids[vid]
                 if p[0] != s or i not in ids: continue
-                if by_pair[p] == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
-                array = f'*{count[p]}' if count[p] > 1 else ''
-                res.append(f'{by_pair[p].upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
+                if kind == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
+                array = f'*{k}' if k > 1 else ''
+                res.append(f'{kind.upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
         if param(r'spvDynamicOffsets', dyn_slot):
             res.append(f'q:0.0={dyn_slot}')
             for s, name, i in sorted(set(re.findall(r'spvDescriptorSet(\d+)\.(\w+)\s*\+\s*spvDynamicOffsets\[(\d+)\]', src))):
