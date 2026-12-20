@@ -1213,7 +1213,7 @@ static void region_free(uint64_t *r, int param) {
 // What the alias region has room for in one more region: past the end of the regions made so far, less STDALLOC_LATER for those made later, in 32 MB steps (0 = none)
 static uint64_t alias_room(void) {
     mem_init();
-    uint64_t reach = 0x3e00000;   // the node area with the SDK-wide cut (sdk_patches.py); a build without it keeps 1 GB, and a 12 GB request fails there as before
+    uint64_t reach = DM_GAME_NODE_AREA;   // the SDK's node area at the alias region's start: 62 MB with the SDK-wide cut (sdk_patches.py), ~1 GB on an SDK build no reviewed rule covers (profile key node_area, game.py)
     pthread_mutex_lock(&g_rgn_lock);
     for (int i = 0; i < g_nrgn; i++) if (g_rgn[i].off + g_rgn[i].size > reach) reach = g_rgn[i].off + g_rgn[i].size;
     pthread_mutex_unlock(&g_rgn_lock);
