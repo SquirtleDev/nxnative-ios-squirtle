@@ -192,7 +192,9 @@ def footer(f):
     if (ver in LEGACY_FOOTER) != (back == 0x2c) or (ver == 9) != (back == 0xcd): raise ValueError(f'a version {ver} pak footer with its magic {back:#x} bytes from the end, where that version has none')
     if ver in LEGACY_FOOTER:
         lead = 16 if ver == 7 else 0   # the encryption key GUID; version 3 has no encrypted-index flag either
-        f.seek(-(0x2c + lead + (ver > 3)), 2); ft = f.read(0x2c + lead + (ver > 3))
+        need = 0x2c + lead + (ver > 3)
+        if f.seek(0, 2) < need: raise ValueError(f'a version {ver} pak footer is {need} bytes, longer than the file')
+        f.seek(-need, 2); ft = f.read(need)
         ioff, isz = struct.unpack_from('<QQ', ft, lead + (ver > 3) + 8)
         enc, methods = (ft[lead] if ver > 3 else 0), [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)]
     else:
